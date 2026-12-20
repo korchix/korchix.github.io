@@ -216,6 +216,19 @@ def normalize_product(product: dict[str, Any]) -> dict[str, Any] | None:
         return None
 
     normalized = dict(product)
+    # Apps parse app_sale_price and original_price without null checks and show them
+    # side by side, so both must exist and be in the same (target) currency.
+    if product.get("target_sale_price"):
+        target_currency = product.get("target_sale_price_currency") or "USD"
+        normalized["app_sale_price"] = product["target_sale_price"]
+        normalized["app_sale_price_currency"] = target_currency
+        normalized["sale_price"] = product["target_sale_price"]
+        normalized["sale_price_currency"] = target_currency
+        if product.get("target_original_price"):
+            normalized["original_price"] = product["target_original_price"]
+            normalized["original_price_currency"] = target_currency
+    if not normalized.get("original_price"):
+        normalized["original_price"] = normalized["app_sale_price"]
     normalized["product_small_image_urls"] = {"string": normalize_image_urls(product)}
     if not normalized.get("promotion_link"):
         normalized["promotion_link"] = normalized.get("product_detail_url")
@@ -375,6 +388,83 @@ def write_json(path: Path, payload: Any) -> None:
     tmp_path.replace(path)
 
 
+CAMEL_KEYS = [
+    "appSalePrice",
+    "originalPrice",
+    "productDetailUrl",
+    "productSmallImageUrls",
+    "discount",
+    "productMainImageUrl",
+    "productVideoUrl",
+    "promotionLink",
+    "productTitle",
+    "originalPriceCurrency",
+]
+# Fields the shopping apps read from raw feeds, several without null checks
+# (e.g. double.parse(json['app_sale_price'])).
+RAW_REQUIRED_KEYS = [
+    "app_sale_price",
+    "original_price",
+    "discount",
+    "product_small_image_urls",
+    "product_detail_url",
+    "product_main_image_url",
+    "promotion_link",
+    "product_title",
+    "original_price_currency",
+]
+
+
+def value_shape(value: Any) -> str:
+    if isinstance(value, dict):
+        return "dict[" + ",".join(sorted(value)) + "]"
+    return type(value).__name__
+
+
+def is_price_text(value: Any) -> bool:
+    try:
+        float(str(value))
+    except ValueError:
+        return False
+    return isinstance(value, str)
+
+
+def payload_contract_errors(items: list[dict[str, Any]], schema: str, previous: Any) -> list[str]:
+    """Checks a new payload against the app contract and the shape of the file it replaces."""
+    keys = CAMEL_KEYS if schema == "camel" else RAW_REQUIRED_KEYS
+    reference = previous[0] if isinstance(previous, list) and previous and isinstance(previous[0], dict) else {}
+    errors: list[str] = []
+    for index, item in enumerate(items):
+        if schema == "camel" and list(item) != CAMEL_KEYS:
+            errors.append(f"item {index}: camel keys differ: {list(item)}")
+        for key in keys:
+            value = item.get(key)
+            if value is None or (value == "" and key != "productVideoUrl"):
+                errors.append(f"item {index}: missing {key}")
+                continue
+            if key in reference and value_shape(value) != value_shape(reference[key]):
+                errors.append(
+                    f"item {index}: {key} is {value_shape(value)}, file has {value_shape(reference[key])}"
+                )
+        if schema == "camel":
+            if not isinstance(item.get("appSalePrice"), float) or not isinstance(item.get("originalPrice"), float):
+                errors.append(f"item {index}: camel prices must be floats")
+            if not isinstance(item.get("discount"), int):
+                errors.append(f"item {index}: camel discount must be int")
+            if not all(isinstance(url, str) for url in item.get("productSmallImageUrls") or []):
+                errors.append(f"item {index}: productSmallImageUrls must be a list of strings")
+        else:
+            for key in ("app_sale_price", "original_price"):
+                if not is_price_text(item.get(key)):
+                    errors.append(f"item {index}: {key} is not a numeric string")
+            images = item.get("product_small_image_urls")
+            if not isinstance(images, dict) or not isinstance(images.get("string"), list):
+                errors.append(f"item {index}: product_small_image_urls must be {{'string': [...]}}")
+        if len(errors) > 5:
+            break
+    return errors
+
+
 def trim_existing_feed(path: Path, count_multiple: int) -> None:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -439,6 +529,7 @@ def refresh_feeds(only: str | None, dry_run: bool) -> int:
         component_keywords = feed.get("component_keywords") or []
         require_any_keywords = feed.get("require_any_keywords") or []
         count_multiple = int(feed.get("count_multiple", 1))
+        parts_ratio = min(float(feed.get("parts_ratio", 0)), 0.9)
         match_all = bool(feed.get("match_all_keywords", False))
         whole_word_keywords = bool(feed.get("whole_word_keywords", False))
         category_ids = [str(category_id) for category_id in feed.get("category_ids", [])]
@@ -473,6 +564,7 @@ def refresh_feeds(only: str | None, dry_run: bool) -> int:
                     source_products.extend(category_cache[cache_key])
 
             seen_titles: set[str] = set()
+            parts: list[dict[str, Any]] = []
             for product in source_products:
                 title = str(product.get("product_title") or "")
                 if whole_word_keywords:
@@ -480,13 +572,14 @@ def refresh_feeds(only: str | None, dry_run: bool) -> int:
                         continue
                 elif not matches_keywords(title, keywords, match_all):
                     continue
-                if matches_words(title, exclude_keywords):
-                    continue
                 # Kit titles list their contents (battery, servo, camera...); parts name
                 # those components without any complete-product marker.
-                if matches_words(title, component_keywords) and not matches_words(title, KIT_MARKERS):
+                is_part = matches_words(title, exclude_keywords) or (
+                    matches_words(title, component_keywords) and not matches_words(title, KIT_MARKERS)
+                )
+                if is_part and parts_ratio <= 0:
                     continue
-                if require_any_keywords and not matches_words(title, require_any_keywords):
+                if not is_part and require_any_keywords and not matches_words(title, require_any_keywords):
                     continue
                 product_id = str(product.get("product_id") or product.get("product_detail_url"))
                 fingerprint = title_fingerprint(title)
@@ -494,7 +587,12 @@ def refresh_feeds(only: str | None, dry_run: bool) -> int:
                     continue
                 seen_ids.add(product_id)
                 seen_titles.add(fingerprint)
-                products.append(product)
+                (parts if is_part else products).append(product)
+
+            # Apps with a Parts section get spare parts appended, capped to a share of the feed.
+            if parts_ratio > 0:
+                max_parts = int(len(products) * parts_ratio / (1 - parts_ratio))
+                products.extend(parts[:max_parts])
 
             # Some published apps slice the list in chunks of 10 and crash on a partial chunk.
             if count_multiple > 1:
@@ -510,6 +608,16 @@ def refresh_feeds(only: str | None, dry_run: bool) -> int:
                 if schema == "camel"
                 else products
             )
+
+            previous = None
+            if output_path.exists():
+                try:
+                    previous = json.loads(output_path.read_text(encoding="utf-8"))
+                except json.JSONDecodeError:
+                    previous = None
+            contract_errors = payload_contract_errors(serializable, schema, previous)
+            if contract_errors:
+                raise RuntimeError("payload contract failed: " + "; ".join(contract_errors[:5]))
 
             if dry_run:
                 print(f"  dry-run: {len(serializable)} products")
@@ -908,8 +1016,36 @@ def rebuild_manifest() -> None:
             }
         )
 
+    # kor_rc_cars is a single feed split in-app into RC Vehicles / FPV / Parts by title
+    # keywords (lib/utils/category_keywords.dart), so it mixes all RC searches plus parts.
+    kor_output = "kor_rc_cars/rc_cars.json"
+    kor_searches = [
+        search
+        for category in ("cars", "trucks", "racing", "drones", "fpv", "helicopter", "boat", "airplane", "tank_train")
+        for search in rc_categories[category][0]
+    ]
+    kor_searches += ["RC car parts", "RC upgrade parts", "FPV drone parts"]
+    feeds = [feed for feed in feeds if feed["output"] != kor_output]
+    feeds.append(
+        {
+            "id": "kor-rc-cars",
+            "group": "kor_rc_cars",
+            "output": kor_output,
+            "category_ids": ["200001385"],
+            "keywords": ["rc", "remote control", "fpv", "drone", "quadcopter"],
+            "whole_word_keywords": True,
+            "search_keywords": list(dict.fromkeys(kor_searches)),
+            "exclude_keywords": rc_hard_excludes,
+            "component_keywords": rc_components,
+            "require_any_keywords": rc_require_any,
+            "parts_ratio": 0.2,
+            "schema": "aliexpress_raw",
+            "pages_to_fetch": 8,
+            "min_products": 200,
+        }
+    )
+
     legacy_feeds = [
-        ("kor-rc-cars", "kor_rc_cars/rc_cars.json", "200001385"),
         ("dresses-legacy-underscore", "dresses/Dresses_.json", "200000347"),
     ]
     for feed_id, output, category_id in legacy_feeds:
