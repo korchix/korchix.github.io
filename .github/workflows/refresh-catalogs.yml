@@ -1,0 +1,45 @@
+name: Refresh shopping catalogs
+
+on:
+  schedule:
+    - cron: "0 3 1 * *"
+  workflow_dispatch:
+    inputs:
+      only:
+        description: "Optional feed filter, for example rc_cars or jewelry"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out catalog repository
+        uses: actions/checkout@v4
+
+      - name: Refresh catalogs
+        env:
+          ALI_APP_KEY: ${{ secrets.ALI_APP_KEY }}
+          ALI_APP_SECRET: ${{ secrets.ALI_APP_SECRET }}
+          ONLY: ${{ github.event.inputs.only }}
+        run: |
+          if [ -n "$ONLY" ]; then
+            python3 scripts/catalogs/refresh_catalogs.py --only "$ONLY"
+          else
+            python3 scripts/catalogs/refresh_catalogs.py
+          fi
+
+      - name: Commit updated catalogs
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add assets/css/bootstrap/js scripts/catalogs/last_refresh.json
+          if git diff --cached --quiet; then
+            echo "No catalog changes to commit."
+            exit 0
+          fi
+          git commit -m "Refresh shopping catalogs"
+          git push

@@ -1,2 +1,5 @@
-
 *.py
+!scripts/catalogs/*.py
+.DS_Store
+**/.DS_Store
+scripts/catalogs/*.tmp
