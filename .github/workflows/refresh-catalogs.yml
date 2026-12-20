@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       only:
-        description: "Optional feed filter, for example rc_cars or jewelry"
+        description: "Optional comma-separated feed filter, for example rc_cars,all_rc_cars"
         required: false
         default: ""
 
@@ -33,6 +33,8 @@ jobs:
           fi
 
       - name: Commit updated catalogs
+        # Failed feeds keep their previous file; still publish the feeds that succeeded.
+        if: ${{ !cancelled() }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

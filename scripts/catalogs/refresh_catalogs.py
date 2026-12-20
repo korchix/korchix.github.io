@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -36,6 +37,60 @@ TRACKING_ID = "korchix"
 APP_SIGNATURE = "sssfffxxgggg"
 REQUEST_PAUSE_SECONDS = 0.35
 MAX_RETRIES = 3
+
+# Markers that only a complete model carries; part titles say "for RC toys" or
+# "6CH receiver", so "toy" and channel counts are not strong enough here.
+KIT_MARKERS = [
+    "rtf",
+    "rtr",
+    "bnf",
+    "pnp",
+    "ready to fly",
+    "ready to run",
+    "ready to go",
+    "gift",
+    "kid",
+    "children",
+    "boy",
+    "girl",
+    "beginner",
+    "adult",
+    "foldable",
+    "obstacle avoidance",
+    "with camera",
+    "dual camera",
+]
+
+RC_PRODUCT_MARKERS = [
+    *KIT_MARKERS,
+    "toy",
+    "remote control",
+    "2.4g",
+    "2.4ghz",
+    "2ch",
+    "3ch",
+    "3.5ch",
+    "4ch",
+    "5ch",
+    "6ch",
+    "7ch",
+    "8ch",
+    "9ch",
+    "10ch",
+    "channel",
+    "gyro",
+    "altitude hold",
+    "4wd",
+    "2wd",
+    "1:10",
+    "1:12",
+    "1:14",
+    "1:16",
+    "1:18",
+    "1:20",
+    "1:24",
+    "1:28",
+]
 
 
 def load_local_env() -> None:
@@ -186,6 +241,10 @@ def parse_price(value: Any) -> float:
 def to_camel_product(product: dict[str, Any]) -> dict[str, Any]:
     sale_price = product.get("target_sale_price") or product.get("app_sale_price")
     original_price = product.get("target_original_price") or product.get("original_price")
+    if product.get("target_sale_price"):
+        currency = product.get("target_sale_price_currency") or "USD"
+    else:
+        currency = product.get("original_price_currency") or "USD"
     return {
         "appSalePrice": parse_price(sale_price),
         "originalPrice": parse_price(original_price or sale_price),
@@ -196,9 +255,7 @@ def to_camel_product(product: dict[str, Any]) -> dict[str, Any]:
         "productVideoUrl": product.get("product_video_url") or "",
         "promotionLink": product.get("promotion_link") or product.get("product_detail_url"),
         "productTitle": product.get("product_title"),
-        "originalPriceCurrency": product.get("original_price_currency")
-        or product.get("target_sale_price_currency")
-        or "USD",
+        "originalPriceCurrency": currency,
     }
 
 
@@ -212,9 +269,17 @@ def matches_keywords(title: str, keywords: list[str], match_all: bool) -> bool:
     return all(checks) if match_all else any(checks)
 
 
-def matches_excluded_keywords(title: str, exclude_keywords: list[str]) -> bool:
-    haystack = title.lower()
-    return any(keyword.lower() in haystack for keyword in exclude_keywords if keyword.strip())
+def matches_words(title: str, words: list[str]) -> bool:
+    """Whole-word match, so 'esc' does not hit 'descent' and 'part' does not hit 'party'."""
+    terms = [re.escape(word.strip().lower()) for word in words if word.strip()]
+    if not terms:
+        return False
+    pattern = r"(?<![a-z0-9])(?:" + "|".join(terms) + r")(?:s|es)?(?![a-z0-9])"
+    return re.search(pattern, title.lower()) is not None
+
+
+def title_fingerprint(title: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", title.lower())
 
 
 def fetch_query_products(
@@ -310,6 +375,17 @@ def write_json(path: Path, payload: Any) -> None:
     tmp_path.replace(path)
 
 
+def trim_existing_feed(path: Path, count_multiple: int) -> None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    if not isinstance(data, list) or len(data) < count_multiple or len(data) % count_multiple == 0:
+        return
+    write_json(path, data[: len(data) - len(data) % count_multiple])
+    print(f"  kept previous file, trimmed to {len(data) - len(data) % count_multiple} products")
+
+
 def load_manifest() -> dict[str, Any]:
     if not MANIFEST_PATH.exists():
         raise SystemExit(f"Manifest not found: {MANIFEST_PATH}")
@@ -319,17 +395,19 @@ def load_manifest() -> dict[str, Any]:
 def feed_matches_only(feed: dict[str, Any], only: str | None) -> bool:
     if not only:
         return True
-    needle = only.lower().strip("/")
     group = str(feed.get("group", "")).lower()
     output = str(feed.get("output", "")).lower()
     feed_id = str(feed.get("id", "")).lower()
-    return (
-        group == needle
-        or output == needle
-        or output.startswith(f"{needle}/")
-        or feed_id == needle
-        or feed_id.startswith(f"{needle}-")
-    )
+    for needle in (part.lower().strip().strip("/") for part in only.split(",")):
+        if needle and (
+            group == needle
+            or output == needle
+            or output.startswith(f"{needle}/")
+            or feed_id == needle
+            or feed_id.startswith(f"{needle}-")
+        ):
+            return True
+    return False
 
 
 def refresh_feeds(only: str | None, dry_run: bool) -> int:
@@ -358,8 +436,11 @@ def refresh_feeds(only: str | None, dry_run: bool) -> int:
         keywords = feed.get("keywords") or []
         search_keywords = feed.get("search_keywords") or []
         exclude_keywords = feed.get("exclude_keywords") or []
+        component_keywords = feed.get("component_keywords") or []
         require_any_keywords = feed.get("require_any_keywords") or []
+        count_multiple = int(feed.get("count_multiple", 1))
         match_all = bool(feed.get("match_all_keywords", False))
+        whole_word_keywords = bool(feed.get("whole_word_keywords", False))
         category_ids = [str(category_id) for category_id in feed.get("category_ids", [])]
 
         print(f"Refreshing {feed_id} -> {output_rel}")
@@ -391,21 +472,35 @@ def refresh_feeds(only: str | None, dry_run: bool) -> int:
                         )
                     source_products.extend(category_cache[cache_key])
 
+            seen_titles: set[str] = set()
             for product in source_products:
                 title = str(product.get("product_title") or "")
-                if not matches_keywords(title, keywords, match_all):
+                if whole_word_keywords:
+                    if keywords and not matches_words(title, keywords):
+                        continue
+                elif not matches_keywords(title, keywords, match_all):
                     continue
-                if matches_excluded_keywords(title, exclude_keywords):
+                if matches_words(title, exclude_keywords):
                     continue
-                if require_any_keywords and not matches_keywords(title, require_any_keywords, False):
+                # Kit titles list their contents (battery, servo, camera...); parts name
+                # those components without any complete-product marker.
+                if matches_words(title, component_keywords) and not matches_words(title, KIT_MARKERS):
+                    continue
+                if require_any_keywords and not matches_words(title, require_any_keywords):
                     continue
                 product_id = str(product.get("product_id") or product.get("product_detail_url"))
-                if product_id in seen_ids:
+                fingerprint = title_fingerprint(title)
+                if product_id in seen_ids or fingerprint in seen_titles:
                     continue
                 seen_ids.add(product_id)
+                seen_titles.add(fingerprint)
                 products.append(product)
 
-            if len(products) < min_products:
+            # Some published apps slice the list in chunks of 10 and crash on a partial chunk.
+            if count_multiple > 1:
+                products = products[: len(products) - len(products) % count_multiple]
+
+            if len(products) < max(min_products, count_multiple):
                 raise RuntimeError(
                     f"{feed_id} returned {len(products)} products, below min_products={min_products}"
                 )
@@ -433,6 +528,8 @@ def refresh_feeds(only: str | None, dry_run: bool) -> int:
         except Exception as error:  # noqa: BLE001 - keep other feeds running
             print(f"  FAILED: {error}", file=sys.stderr)
             report["failed"].append({"id": feed_id, "error": str(error)})
+            if count_multiple > 1 and not dry_run:
+                trim_existing_feed(output_path, count_multiple)
 
     report["finished_at"] = datetime.now(timezone.utc).isoformat()
     if not dry_run:
@@ -467,15 +564,6 @@ FALLBACK_FEEDS = {
         "category_ids": ["201516501"],
         "keywords": ["shirt", "blouse", "tee"],
     },
-    "all_rc_cars/airplanes.json": {"category_ids": ["200001385"], "keywords": ["airplane", "plane", "aircraft"]},
-    "all_rc_cars/animal_robot.json": {"category_ids": ["200001385"], "keywords": ["robot", "robotic"]},
-    "all_rc_cars/boat_submarine.json": {"category_ids": ["200001385"], "keywords": ["boat", "submarine"]},
-    "all_rc_cars/cars.json": {"category_ids": ["200001385"], "keywords": ["rc car", "crawler", "drift", "buggy"]},
-    "all_rc_cars/helicopter.json": {"category_ids": ["200001385"], "keywords": ["helicopter"]},
-    "all_rc_cars/quadcopter_drones.json": {"category_ids": ["200001385"], "keywords": ["drone", "quadcopter", "fpv"]},
-    "all_rc_cars/racing.json": {"category_ids": ["200001385"], "keywords": ["racing", "drift"]},
-    "all_rc_cars/tank_train.json": {"category_ids": ["200001385"], "keywords": ["tank", "train", "railway"]},
-    "all_rc_cars/trucks.json": {"category_ids": ["200001385"], "keywords": ["truck", "tractor"]},
     "cover_cases/cover_cases.json": {"category_ids": ["100001205"], "keywords": ["case", "cover"]},
     "dresses/Dresses_.json": {"category_ids": ["200000347"], "keywords": []},
     "drones_quadcopter/Quadcopter_drone.json": {
@@ -591,71 +679,220 @@ def rebuild_manifest() -> None:
             }
         )
 
-    rc_part_excludes = [
-        "servo",
+    rc_hard_excludes = [
+        "spare",
+        "replacement",
+        "upgrade",
+        "part",
+        "accessory",
+        "accessories",
+        "blade",
+        "canopy",
+        "cable",
+        "wire",
+        "connector",
+        "plug",
+        "adapter",
+        "screw",
+        "bearing",
+        "shaft",
+        "axle",
+        "hub",
+        "balance bar",
+        "tail rotor",
+        "main rotor",
+        "rotor head",
+        "swashplate",
+        "skid",
+        "linkage",
+        "tail boom",
+        "mainboard",
+        "pcb",
+        "mount",
+        "holder",
+        "bracket",
+        "decal",
+        "sticker",
+        "tool",
+        "program card",
+        "flight controller",
+        "stabilizer",
+        "regulator",
+        "ubec",
+        "bec",
+        "beeper",
+        "buzzer",
+        "tracker",
+        "landing pad",
+        "frame kit",
+        "vtx",
+        "goggle",
+        "bag",
+        "case",
+        "storage",
+        "bottle",
+        "fuel",
+        "radio system",
         "esc",
+        "speed controller",
+        "power combo",
+        "distribution board",
+        "frame",
+        "cover",
+        "for rc",
+        "fit for",
+        "for dji",
+        "for wltoys",
+        "for hpi",
+        "for traxxas",
+        "for axial",
+    ]
+    rc_components = [
+        "servo",
         "motor",
         "gear",
-        "bearing",
-        "screw",
-        "tire",
-        "tyre",
-        "wheel",
         "battery",
+        "batteries",
+        "lipo",
         "charger",
         "propeller",
         "receiver",
         "transmitter",
-        "spare",
-        "replacement",
-        "upgrade",
-        "parts",
-        "part ",
-        "accessory",
-        "accessories",
+        "tire",
+        "tyre",
+        "wheel",
         "shell",
-        "axle",
-        "hub",
         "antenna",
         "camera",
-        "cable",
-        "connector",
+        "light",
+        "controller",
     ]
-    complete_product_terms = ["rtr", "rtf", "toy", "remote control", "ready to"]
-    rc_feeds = [
-        ("rc-cars", "rc_cars/RC_Car.json", ["RC car RTR", "RC crawler RTR", "RC drift car"], ["rc car", "crawler", "drift", "buggy"]),
-        ("rc-fpv-drone", "rc_cars/FPV_Racing_Drone.json", ["FPV drone", "FPV racing drone", "ready to fly drone"], ["fpv", "drone"]),
-        ("rc-airplane", "rc_cars/RC_Airplane.json", ["RC airplane", "RC plane kit"], ["airplane", "plane", "aircraft"]),
-        ("rc-quadcopter", "rc_cars/RC_Quadcopters.json", ["RC quadcopter", "RC drone"], ["quadcopter", "drone"]),
-        ("rc-robots", "rc_cars/rc_robots.json", ["RC robot toy", "robot toy"], ["robot"]),
-        ("rc-boat", "rc_cars/RC_Boat.json", ["RC boat RTR", "remote control boat"], ["boat", "submarine"]),
-        ("rc-helicopter", "rc_cars/RC_Helicopter.json", ["RC helicopter", "remote control helicopter", "RC helicopter toy"], ["helicopter"]),
-        (
-            "rc-vehicles",
-            "rc_cars/rc_onCar_motorcycle_tank.json",
+    rc_require_any = [*RC_PRODUCT_MARKERS, "drone", "quadcopter", "4k", "hd"]
+    # Shared by rc_cars (raw schema) and all_rc_cars (camel schema); identical
+    # search phrases let one refresh reuse the same API results for both apps.
+    rc_categories = {
+        "cars": (
+            ["RC car RTR", "RC crawler RTR", "RC drift car", "RC buggy", "RC car toy"],
+            ["car", "crawler", "drift", "buggy", "off-road", "off road"],
+        ),
+        "trucks": (
+            ["RC truck RTR", "RC monster truck", "RC excavator", "RC tractor"],
+            ["truck", "tractor", "excavator", "bulldozer", "loader", "dump"],
+        ),
+        "drones": (
+            ["RC drone camera", "RC quadcopter", "mini drone toy"],
+            ["drone", "quadcopter"],
+        ),
+        "fpv": (
+            ["FPV drone", "FPV racing drone", "FPV drone RTF"],
+            ["fpv"],
+        ),
+        "helicopter": (
+            [
+                "RC helicopter",
+                "remote control helicopter",
+                "RC helicopter toy",
+                "RC helicopter RTF",
+                "RC helicopter 4CH gyro",
+                "RC helicopter kids",
+            ],
+            ["helicopter"],
+        ),
+        "boat": (
+            ["RC boat RTR", "remote control boat", "RC submarine", "RC speed boat"],
+            ["boat", "submarine", "ship", "yacht"],
+        ),
+        "airplane": (
+            ["RC airplane", "RC plane RTF", "RC glider", "RC fighter jet"],
+            ["airplane", "plane", "glider", "jet", "warbird"],
+        ),
+        "robots": (
+            ["RC robot toy", "robot toy", "RC robot dog", "programmable robot"],
+            ["robot"],
+        ),
+        "animal_robot": (
+            ["RC robot toy", "RC robot dog", "RC animal toy", "RC dinosaur"],
+            ["robot", "dinosaur", "animal", "dog", "spider", "snake", "shark"],
+        ),
+        "tank_train": (
+            ["RC tank", "remote control tank", "RC train set", "electric train set toy"],
+            ["tank", "train", "railway"],
+        ),
+        "racing": (
+            ["RC drift car", "RC racing car", "RC car high speed"],
+            ["racing", "drift", "high speed", "race"],
+        ),
+        "vehicles": (
             ["RC truck RTR", "RC tank", "RC motorcycle"],
             ["truck", "tank", "motorcycle", "tractor"],
         ),
-        ("kor-rc-cars", "kor_rc_cars/rc_cars.json", [], []),
-        ("dresses-legacy-underscore", "dresses/Dresses_.json", [], []),
+    }
+    rc_outputs = [
+        ("rc-cars", "rc_cars/RC_Car.json", "cars", "aliexpress_raw"),
+        ("rc-fpv-drone", "rc_cars/FPV_Racing_Drone.json", "fpv", "aliexpress_raw"),
+        ("rc-airplane", "rc_cars/RC_Airplane.json", "airplane", "aliexpress_raw"),
+        ("rc-quadcopter", "rc_cars/RC_Quadcopters.json", "drones", "aliexpress_raw"),
+        ("rc-robots", "rc_cars/rc_robots.json", "robots", "aliexpress_raw"),
+        ("rc-boat", "rc_cars/RC_Boat.json", "boat", "aliexpress_raw"),
+        ("rc-helicopter", "rc_cars/RC_Helicopter.json", "helicopter", "aliexpress_raw"),
+        ("rc-vehicles", "rc_cars/rc_onCar_motorcycle_tank.json", "vehicles", "aliexpress_raw"),
+        ("all_rc_cars-cars", "all_rc_cars/cars.json", "cars", "camel"),
+        ("all_rc_cars-trucks", "all_rc_cars/trucks.json", "trucks", "camel"),
+        ("all_rc_cars-quadcopter_drones", "all_rc_cars/quadcopter_drones.json", "drones", "camel"),
+        ("all_rc_cars-helicopter", "all_rc_cars/helicopter.json", "helicopter", "camel"),
+        ("all_rc_cars-boat_submarine", "all_rc_cars/boat_submarine.json", "boat", "camel"),
+        ("all_rc_cars-airplanes", "all_rc_cars/airplanes.json", "airplane", "camel"),
+        ("all_rc_cars-animal_robot", "all_rc_cars/animal_robot.json", "animal_robot", "camel"),
+        ("all_rc_cars-tank_train", "all_rc_cars/tank_train.json", "tank_train", "camel"),
+        ("all_rc_cars-racing", "all_rc_cars/racing.json", "racing", "camel"),
     ]
-    for feed_id, output, search_keywords, keywords in rc_feeds:
+    for feed_id, output, category, schema in rc_outputs:
+        search_keywords, keywords = rc_categories[category]
         feeds = [feed for feed in feeds if feed["output"] != output]
         feeds.append(
             {
                 "id": feed_id,
                 "group": output.split("/", 1)[0],
                 "output": output,
-                "category_ids": ["200000347"] if output.startswith("dresses/") else ["200001385"],
+                "category_ids": ["200001385"],
                 "keywords": keywords,
+                "whole_word_keywords": True,
                 "search_keywords": search_keywords,
-                "exclude_keywords": rc_part_excludes if search_keywords else [],
-                "require_any_keywords": complete_product_terms if search_keywords else [],
-                "schema": "aliexpress_raw",
-                "pages_to_fetch": 10 if search_keywords else 22,
-                "min_products": 5 if search_keywords else 50,
+                "exclude_keywords": rc_hard_excludes,
+                "component_keywords": rc_components,
+                "require_any_keywords": rc_require_any,
+                "schema": schema,
+                "pages_to_fetch": 8,
+                "min_products": 10,
             }
         )
+
+    legacy_feeds = [
+        ("kor-rc-cars", "kor_rc_cars/rc_cars.json", "200001385"),
+        ("dresses-legacy-underscore", "dresses/Dresses_.json", "200000347"),
+    ]
+    for feed_id, output, category_id in legacy_feeds:
+        feeds = [feed for feed in feeds if feed["output"] != output]
+        feeds.append(
+            {
+                "id": feed_id,
+                "group": output.split("/", 1)[0],
+                "output": output,
+                "category_ids": [category_id],
+                "keywords": [],
+                "schema": "aliexpress_raw",
+                "pages_to_fetch": 22,
+                "min_products": 50,
+            }
+        )
+
+    # all_rc_cars and cover_cases slice their grids in chunks of 10 (see their
+    # category_screen.dart) and crash when a list ends in a partial chunk.
+    chunked_groups = {"all_rc_cars", "cover_cases"}
+    for feed in feeds:
+        if feed["group"] in chunked_groups:
+            feed["count_multiple"] = 10
+            feed["min_products"] = max(int(feed.get("min_products", 0)), 10)
 
     manifest = {
         "defaults": {
@@ -671,7 +908,10 @@ def rebuild_manifest() -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Refresh AliExpress catalogs for shopping apps.")
-    parser.add_argument("--only", help="Refresh feeds whose id, group, or output contains this text.")
+    parser.add_argument(
+        "--only",
+        help="Comma-separated groups, outputs, or feed ids to refresh (e.g. rc_cars,all_rc_cars).",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Fetch and validate without writing catalog files.")
     parser.add_argument("--rebuild-manifest", action="store_true", help="Rebuild catalogs.json from existing JSON files.")
     return parser.parse_args()
