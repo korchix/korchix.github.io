@@ -674,10 +674,6 @@ FALLBACK_FEEDS = {
     },
     "cover_cases/cover_cases.json": {"category_ids": ["100001205"], "keywords": ["case", "cover"]},
     "dresses/Dresses_.json": {"category_ids": ["200000347"], "keywords": []},
-    "drones_quadcopter/Quadcopter_drone.json": {
-        "category_ids": ["200001385"],
-        "keywords": ["drone", "quadcopter", "fpv"],
-    },
     "sunglasses/sunGlasses.json": {"category_ids": ["200000440"], "keywords": ["sunglass", "eyewear"]},
     "womenshoes/heels.json": {"category_ids": ["200133142"], "keywords": ["heel"]},
     "womenshoes/boots.json": {"category_ids": ["200133142"], "keywords": ["boot"]},
@@ -1040,6 +1036,38 @@ def rebuild_manifest() -> None:
             "require_any_keywords": rc_require_any,
             "parts_ratio": 0.2,
             "schema": "aliexpress_raw",
+            "pages_to_fetch": 8,
+            "min_products": 200,
+        }
+    )
+
+    # drones and all_drones show this single feed as their whole store; the drone
+    # category itself returns mostly parts, so use searches and keep parts a minority.
+    drones_output = "drones_quadcopter/Quadcopter_drone.json"
+    drone_searches = [
+        *rc_categories["drones"][0],
+        *rc_categories["fpv"][0],
+        "drone 4K camera",
+        "GPS drone",
+        "foldable drone",
+        "obstacle avoidance drone",
+        "FPV drone parts",
+    ]
+    feeds = [feed for feed in feeds if feed["output"] != drones_output]
+    feeds.append(
+        {
+            "id": "drones_quadcopter-Quadcopter_drone",
+            "group": "drones_quadcopter",
+            "output": drones_output,
+            "category_ids": ["200001385"],
+            "keywords": ["drone", "quadcopter", "fpv"],
+            "whole_word_keywords": True,
+            "search_keywords": list(dict.fromkeys(drone_searches)),
+            "exclude_keywords": rc_hard_excludes,
+            "component_keywords": rc_components,
+            "require_any_keywords": rc_require_any,
+            "parts_ratio": 0.1,
+            "schema": "camel",
             "pages_to_fetch": 8,
             "min_products": 200,
         }
