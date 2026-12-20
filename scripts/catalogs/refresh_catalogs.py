@@ -27,6 +27,7 @@ REPO_ROOT = SCRIPT_DIR.parents[1]
 CATALOG_ROOT = REPO_ROOT / "assets" / "css" / "bootstrap" / "js"
 MANIFEST_PATH = SCRIPT_DIR / "catalogs.json"
 REPORT_PATH = SCRIPT_DIR / "last_refresh.json"
+ENV_PATH = SCRIPT_DIR / ".env"
 
 API_BASE = "https://api-sg.aliexpress.com"
 API_METHOD = "aliexpress.affiliate.hotproduct.download"
@@ -37,13 +38,28 @@ REQUEST_PAUSE_SECONDS = 0.35
 MAX_RETRIES = 3
 
 
+def load_local_env() -> None:
+    if not ENV_PATH.exists():
+        return
+    for raw_line in ENV_PATH.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip("'").strip('"')
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
 def load_credentials() -> tuple[str, str]:
+    load_local_env()
     app_key = os.environ.get("ALI_APP_KEY", "").strip()
     app_secret = os.environ.get("ALI_APP_SECRET", "").strip()
     if not app_key or not app_secret:
         raise SystemExit(
             "Missing ALI_APP_KEY or ALI_APP_SECRET. "
-            "Set them in the environment or GitHub Actions secrets."
+            "Set them in the environment, scripts/catalogs/.env, or GitHub Actions secrets."
         )
     return app_key, app_secret
 

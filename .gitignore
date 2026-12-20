@@ -3,3 +3,6 @@
 .DS_Store
 **/.DS_Store
 scripts/catalogs/*.tmp
+scripts/catalogs/.env
+scripts/catalogs/__pycache__/
+**/__pycache__/
