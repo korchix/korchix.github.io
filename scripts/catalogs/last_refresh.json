@@ -1,1 +1,1 @@
-{"started_at":"2026-12-20T15:43:55.432986+00:00","feeds":[{"id":"drones_quadcopter-Quadcopter_drone","output":"drones_quadcopter/Quadcopter_drone.json","count":318,"schema":"camel"}],"failed":[],"finished_at":"2026-12-20T15:50:03.539619+00:00"}
+{"started_at":"2026-12-25T00:05:12.583877+00:00","feeds":[{"id":"mobile_phones-MobilePhones","output":"mobile_phones/MobilePhones.json","count":387,"schema":"aliexpress_raw"}],"failed":[],"finished_at":"2026-12-25T00:06:55.285384+00:00"}

@@ -530,6 +530,7 @@ def refresh_feeds(only: str | None, dry_run: bool) -> int:
         require_any_keywords = feed.get("require_any_keywords") or []
         count_multiple = int(feed.get("count_multiple", 1))
         parts_ratio = min(float(feed.get("parts_ratio", 0)), 0.9)
+        max_per_brand = int(feed.get("max_per_brand", 0))
         match_all = bool(feed.get("match_all_keywords", False))
         whole_word_keywords = bool(feed.get("whole_word_keywords", False))
         category_ids = [str(category_id) for category_id in feed.get("category_ids", [])]
@@ -588,6 +589,17 @@ def refresh_feeds(only: str | None, dry_run: bool) -> int:
                 seen_ids.add(product_id)
                 seen_titles.add(fingerprint)
                 (parts if is_part else products).append(product)
+
+            # Titles lead with the brand; cap each one so a single seller can't fill the store.
+            if max_per_brand > 0:
+                brand_counts: dict[str, int] = {}
+                capped: list[dict[str, Any]] = []
+                for product in products:
+                    brand = title_fingerprint(str(product.get("product_title") or "").split(" ", 1)[0])
+                    brand_counts[brand] = brand_counts.get(brand, 0) + 1
+                    if brand_counts[brand] <= max_per_brand:
+                        capped.append(product)
+                products = capped
 
             # Apps with a Parts section get spare parts appended, capped to a share of the feed.
             if parts_ratio > 0:
@@ -1069,6 +1081,78 @@ def rebuild_manifest() -> None:
             "parts_ratio": 0.1,
             "schema": "camel",
             "pages_to_fetch": 8,
+            "min_products": 200,
+        }
+    )
+
+    # mobile_phones and kor_mobiles show this single feed as their whole store; the
+    # category hot list is short and dominated by a couple of clone brands.
+    phones_output = "mobile_phones/MobilePhones.json"
+    phone_searches = [
+        "5G smartphone",
+        "Xiaomi smartphone",
+        "Redmi smartphone",
+        "POCO smartphone",
+        "Samsung Galaxy smartphone",
+        "Honor smartphone",
+        "realme smartphone",
+        "OnePlus smartphone",
+        "rugged smartphone",
+        "Oukitel smartphone",
+        "Doogee smartphone",
+        "Ulefone smartphone",
+        "Blackview smartphone",
+        "gaming phone",
+        "mini smartphone",
+        "senior phone big button",
+        "flip phone",
+        "keypad phone",
+    ]
+    phone_excludes = [
+        "case",
+        "cover",
+        "screen protector",
+        "tempered glass",
+        "protective film",
+        "charger",
+        "adapter",
+        "charging cable",
+        "usb cable",
+        "holder",
+        "stand",
+        "dock",
+        "earphone",
+        "headphone",
+        "lens",
+        "strap",
+        "lanyard",
+        "sticker",
+        "replacement",
+        "lcd",
+        "display assembly",
+        "touch screen digitizer",
+        "motherboard",
+        "housing",
+        "dummy",
+        "accessory",
+        "accessories",
+        "spare part",
+    ]
+    feeds = [feed for feed in feeds if feed["output"] != phones_output]
+    feeds.append(
+        {
+            "id": "mobile_phones-MobilePhones",
+            "group": "mobile_phones",
+            "output": phones_output,
+            "category_ids": ["5090301"],
+            "keywords": [],
+            "whole_word_keywords": True,
+            "search_keywords": phone_searches,
+            "exclude_keywords": phone_excludes,
+            "require_any_keywords": ["phone", "smartphone", "cellphone", "mobile", "celular", "telephone"],
+            "max_per_brand": 60,
+            "schema": "aliexpress_raw",
+            "pages_to_fetch": 4,
             "min_products": 200,
         }
     )
